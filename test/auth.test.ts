@@ -7,7 +7,7 @@ import { migrate } from "drizzle-orm/pglite/migrator"
 import { Effect, Layer, Option } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { createEmulator } from "emulate"
-import { allowedByEmail, Auth, emailListed, ENTRA_ID, LOCAL, problems, SSO_ID } from "../src/auth.ts"
+import { allowedByEmail, Auth, emailListed, ENTRA_ID, graphOf, LOCAL, problems, SSO_ID } from "../src/auth.ts"
 import { Database } from "../src/database.ts"
 import { authAccounts, authSessions, users } from "../src/schema.ts"
 import { configFrom } from "./support.ts"
@@ -200,4 +200,49 @@ test("microsoft sends people to entra's own tenant", async () => {
   } finally {
     await entra.close()
   }
+})
+
+test("entra's userinfo is on microsoft graph, another origin: signing in still goes through", async () => {
+  // shaped like real entra's discovery (the emulator serves everything from one origin, and hid this)
+  const server = Bun.serve({
+    port: 0,
+    fetch: (request) => {
+      const origin = new URL(request.url).origin
+      const tenant = `${origin}/${TENANT}`
+      return Response.json({
+        issuer: `${tenant}/v2.0`,
+        authorization_endpoint: `${tenant}/oauth2/v2.0/authorize`,
+        token_endpoint: `${tenant}/oauth2/v2.0/token`,
+        jwks_uri: `${tenant}/discovery/v2.0/keys`,
+        userinfo_endpoint: "https://graph.microsoft.com/oidc/userinfo",
+        end_session_endpoint: `${tenant}/oauth2/v2.0/logout`,
+      })
+    },
+  })
+  try {
+    const authority = server.url.origin
+    const response = await withAuth({ ...env, ...ENTRA, MEKIKI_ENTRA_AUTHORITY: authority }, (auth) =>
+      Effect.runPromise(
+        auth.handler(
+          new Request("http://localhost:7421/api/auth/sign-in/sso", {
+            method: "POST",
+            headers: { "content-type": "application/json", origin: "http://localhost:7421", "x-mekiki-client-ip": "1.2.3.4" },
+            body: JSON.stringify({ providerId: ENTRA_ID, callbackURL: "/" }),
+          }),
+        ),
+      ),
+    )
+    expect(response.status).toBe(200)
+    const url = new URL(((await response.json()) as { url: string }).url)
+    expect(`${url.origin}${url.pathname}`).toBe(`${authority}/${TENANT}/oauth2/v2.0/authorize`)
+  } finally {
+    await server.stop(true)
+  }
+})
+
+test("microsoft's clouds send userinfo to their graph", () => {
+  expect(graphOf(`https://login.microsoftonline.com/${TENANT}/v2.0`)).toBe("https://graph.microsoft.com")
+  expect(graphOf(`https://login.microsoftonline.us/${TENANT}/v2.0`)).toBe("https://graph.microsoft.com")
+  expect(graphOf(`https://login.chinacloudapi.cn/${TENANT}/v2.0`)).toBe("https://microsoftgraph.chinacloudapi.cn")
+  expect(graphOf("https://acme.okta.com")).toBeUndefined()
 })

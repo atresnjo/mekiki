@@ -75,6 +75,20 @@ const entraParts = ({ entra }: AppConfig["auth"]) =>
 /** entra's issuer for the tenant: `https://login.microsoftonline.com/<tenant id>/v2.0` */
 export const issuerOf = ({ entra }: AppConfig["auth"]) => `${entra.authority}/${Option.getOrThrow(entra.tenantId)}/v2.0`
 
+const CHINA_LOGIN = new Set(["login.chinacloudapi.cn", "login.partner.microsoftonline.cn"])
+const MICROSOFT_LOGIN = new Set(["login.microsoftonline.com", "login.microsoftonline.us", "login.microsoft.com", ...CHINA_LOGIN])
+
+/**
+ * where an entra issuer's discovery sends userinfo: microsoft graph, another origin than the issuer's
+ * (graph.microsoft.com, the us government's clouds included; china's cloud has its own). better auth refuses
+ * a discovery document that points anywhere it wasn't told to trust. undefined when it isn't microsoft's
+ */
+export const graphOf = (issuer: string): string | undefined => {
+  const host = URL.parse(issuer)?.hostname.toLowerCase() ?? ""
+  if (CHINA_LOGIN.has(host)) return "https://microsoftgraph.chinacloudapi.cn"
+  return MICROSOFT_LOGIN.has(host) ? "https://graph.microsoft.com" : undefined
+}
+
 /** what's wrong with the sign-in setup: mekiki doesn't start until it's empty */
 export const problems = (config: Pick<AppConfig, "auth" | "env" | "host">): ReadonlyArray<string> => {
   const { auth } = config
@@ -171,8 +185,15 @@ const create = (input: {
   const issuer = oidc ? value(auth.sso.issuer).replace(/\/$/, "") : ""
   const discovery = Option.getOrElse(auth.sso.discoveryUrl, () => `${issuer}/.well-known/openid-configuration`)
   const entraIssuer = m.microsoft ? issuerOf(auth) : ""
-  // the idps are fetched from the server (discovery, the token exchange): better auth only goes where it's told it may
-  const idpOrigins = [...new Set([...(oidc ? [new URL(issuer).origin, new URL(discovery).origin] : []), ...(m.microsoft ? [new URL(entraIssuer).origin] : [])])]
+  // the idps are fetched from the server (discovery, the token exchange, userinfo): better auth only goes where
+  // it's told it may. entra's userinfo is on microsoft graph, whether it's the button or the generic sso; the
+  // button always gets graph, so another authority (a fake entra while developing) still signs in like the real one
+  const idpOrigins = [
+    ...new Set([
+      ...(oidc ? [new URL(issuer).origin, new URL(discovery).origin, graphOf(issuer)] : []),
+      ...(m.microsoft ? [new URL(entraIssuer).origin, graphOf(entraIssuer) ?? "https://graph.microsoft.com"] : []),
+    ]),
+  ].filter((origin) => origin !== undefined)
 
   const options: BetterAuthOptions = {
     appName: "mekiki",
