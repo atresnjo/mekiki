@@ -19,6 +19,7 @@ import {
   NoOutputGeneratedError,
   Output,
   tool,
+  ToolChoiceViolationError,
 } from "ai"
 import { Context, Duration, Effect, FileSystem, Layer, Option, Redacted, Result, Schema, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
@@ -508,33 +509,43 @@ export const make = Effect.fn("Agent.make")(function* (options: Options, connect
     const spent = { calls: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }
     const sofar = (): Usage | undefined => (spent.calls === 0 ? undefined : { ...spent, costUsd: estimate(model, spent, prices) })
 
+    // `read`: the first step has to call a tool. asked politely, a model with a big diff in front of it
+    // answers from the diff alone, and misses everything the diff doesn't show
+    const generate = (signal: AbortSignal, read: boolean) =>
+      generateText({
+        model: connectModel(model),
+        system: request.system,
+        prompt: request.prompt,
+        output: reviewOutput,
+        reasoning: request.effort,
+        // openai counts reasoning against it too: a deeper review gets more room to think and still answer
+        maxOutputTokens: OUTPUT_TOKENS[request.effort],
+        maxRetries: 2,
+        abortSignal: signal,
+        ...(sandbox
+          ? {
+              tools: tools(sandbox, context),
+              stopWhen: isStepCount(maxSteps),
+              // the last step has no tools: whatever it has read by then, it answers
+              prepareStep: ({ stepNumber }: { readonly stepNumber: number }) =>
+                stepNumber >= maxSteps - 1 ? { activeTools: [] } : read && stepNumber === 0 ? { toolChoice: "required" as const } : undefined,
+            }
+          : {}),
+        onStepEnd: (step) => {
+          const t = tokens(step.usage)
+          spent.calls += 1
+          spent.inputTokens += t.inputTokens
+          spent.cachedInputTokens += t.cachedInputTokens
+          spent.outputTokens += t.outputTokens
+        },
+      })
+
     const result = yield* Effect.tryPromise({
+      // a provider (or a gateway in front of one) that won't be made to call a tool: the review still runs, the model choosing
       try: (signal) =>
-        generateText({
-          model: connectModel(model),
-          system: request.system,
-          prompt: request.prompt,
-          output: reviewOutput,
-          reasoning: request.effort,
-          // openai counts reasoning against it too: a deeper review gets more room to think and still answer
-          maxOutputTokens: OUTPUT_TOKENS[request.effort],
-          maxRetries: 2,
-          abortSignal: signal,
-          ...(sandbox
-            ? {
-                tools: tools(sandbox, context),
-                stopWhen: isStepCount(maxSteps),
-                // the last step has no tools: whatever it has read by then, it answers
-                prepareStep: ({ stepNumber }: { readonly stepNumber: number }) => (stepNumber >= maxSteps - 1 ? { activeTools: [] } : undefined),
-              }
-            : {}),
-          onStepEnd: (step) => {
-            const t = tokens(step.usage)
-            spent.calls += 1
-            spent.inputTokens += t.inputTokens
-            spent.cachedInputTokens += t.cachedInputTokens
-            spent.outputTokens += t.outputTokens
-          },
+        generate(signal, sandbox !== undefined).catch((error: unknown) => {
+          if (!ToolChoiceViolationError.isInstance(error)) throw error
+          return generate(signal, false)
         }),
       catch: (error) => new AgentError({ agent: "api", message: described(error), usage: sofar() }),
     }).pipe(
