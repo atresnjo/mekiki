@@ -130,6 +130,32 @@ describe("the api agent", () => {
     expect(result.usage?.costUsd).toBeCloseTo((3600 * 2 + 1400 * 0.2 + 500 * 10) / 1e6, 10)
   })
 
+  test("with the code, the first call has to read some of it: it can't answer from the diff alone", async () => {
+    const model = new MockLanguageModelV4({ doGenerate: [toolCall("read_file", { path: "src/a.ts" }), answer(REVIEW)] })
+    const { result } = await withAgent(model, (agent) => agent.review(request(true)))
+    expect(result.review).toEqual(REVIEW)
+    const [first, second] = model.doGenerateCalls
+    expect(first?.toolChoice).toEqual({ type: "required" })
+    // after that it's the model's call whether to read more
+    expect(second?.toolChoice).toEqual({ type: "auto" })
+    expect((second?.tools ?? []).length).toBe(3)
+  })
+
+  test("a provider that won't be made to call a tool: asked again with the choice left to it, the review still comes back", async () => {
+    const model = new MockLanguageModelV4({ doGenerate: async () => answer(REVIEW) })
+    const { result } = await withAgent(model, (agent) => agent.review(request(true)))
+    expect(result.review).toEqual(REVIEW)
+    expect(model.doGenerateCalls.map((c) => c.toolChoice)).toEqual([{ type: "required" }, { type: "auto" }])
+  })
+
+  test("a step cap of one leaves no room to read: that one call answers, with no tools", async () => {
+    const model = new MockLanguageModelV4({ doGenerate: [answer(REVIEW)] })
+    const { result } = await withAgent(model, (agent) => agent.review(request(true)), { api: { maxSteps: 1 } })
+    expect(result.review).toEqual(REVIEW)
+    expect(model.doGenerateCalls).toHaveLength(1)
+    expect(model.doGenerateCalls[0]?.tools ?? []).toEqual([])
+  })
+
   test("with the diff alone it's offered no tools, and answers in one call", async () => {
     const model = new MockLanguageModelV4({ doGenerate: [answer(REVIEW)] })
     const { result } = await withAgent(model, (agent) => agent.review({ ...request(false, "low"), model: "claude-haiku-5-5" }))
