@@ -1,7 +1,8 @@
 // unified diff → files the model can review. pure: no effects here
 
 export interface Line {
-  readonly kind: "+" | "-" | " "
+  /** `=`: unchanged code around a hunk that the diff itself doesn't show (see `extend`) */
+  readonly kind: "+" | "-" | " " | "="
   /** line number in the new file; absent for removed lines */
   readonly newLine: number | undefined
   readonly text: string
@@ -144,12 +145,20 @@ export const select = (
   return { selected, skipped }
 }
 
-/** first-fit decreasing: as few chunks as fit, since every chunk is one CLI process */
-export const chunk = (files: ReadonlyArray<FileDiff>, maxChars: number): Array<Array<FileDiff>> => {
+/**
+ * files into chunks, each one agent call: at most `maxChars` of diff and `maxFiles` files in each.
+ * with the checkout, a call reads the code around its files, and the more files it has the fewer
+ * it reads: a 16-file call read one file and skimmed the rest. so a big pull request gets several
+ * calls, the files shared out evenly (9 at 8 a call is 5 and 4, not 8 and 1) and in path order,
+ * so files of one directory, which tend to change together, share a call and what it reads
+ */
+export const chunk = (files: ReadonlyArray<FileDiff>, maxChars: number, maxFiles = Number.POSITIVE_INFINITY): Array<Array<FileDiff>> => {
+  if (files.length === 0) return []
+  const perChunk = Math.ceil(files.length / Math.ceil(files.length / Math.max(1, maxFiles)))
   const bins: Array<{ files: Array<FileDiff>; size: number }> = []
-  for (const file of [...files].sort((a, b) => size(b) - size(a))) {
+  for (const file of [...files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))) {
     const s = size(file)
-    const bin = bins.find((b) => b.size + s <= maxChars)
+    const bin = bins.find((b) => b.files.length < perChunk && b.size + s <= maxChars)
     if (bin) {
       bin.files.push(file)
       bin.size += s
@@ -158,19 +167,69 @@ export const chunk = (files: ReadonlyArray<FileDiff>, maxChars: number): Array<A
   return bins.map((b) => b.files)
 }
 
+/** lines a hunk reaches back, at most, for the line that opens the function or block it sits in */
+export const CONTEXT_BEFORE = 40
+
+const indent = (text: string) => text.length - text.trimStart().length
+/** a line that closes a block, which doesn't open the one a hunk sits in */
+const CLOSER = /^\s*([}\])]|end\b|fi\b|done\b|esac\b)/
+/** a brace on a line of its own (C#, Allman style): the line opening the block is the one above */
+const BARE = /^\s*[{([]\s*$/
+const opens = (text: string, below: number) => text.trim() !== "" && indent(text) < below && !CLOSER.test(text) && !BARE.test(text)
+
+/**
+ * pr-agent's dynamic context, by indentation so it works for any language: a hunk inside a function
+ * or block reaches back to the line that opens it, up to `max` lines, so the model sees what the
+ * change sits in without having to choose to go and read it. `lines` is the file at the head commit.
+ * the added lines are `=`: shown, never commented on, never overlapping the hunk before
+ */
+export const extend = (file: FileDiff, lines: ReadonlyArray<string>, max = CONTEXT_BEFORE): FileDiff => {
+  if (file.status === "added") return file
+  let shown = 0
+  const hunks = file.hunks.map((hunk): Hunk => {
+    const numbered = hunk.lines.filter((l) => l.newLine !== undefined)
+    const first = numbered[0]
+    const last = numbered.at(-1)
+    const changed = hunk.lines.find((l) => l.kind !== " " && l.text.trim() !== "")
+    const floor = shown
+    if (last?.newLine !== undefined) shown = last.newLine
+    if (first?.newLine === undefined || changed === undefined) return hunk
+    // the checkout isn't the file this diff was made from: leave the hunk as it is
+    if (lines[first.newLine - 1] !== first.text) return hunk
+    const target = indent(changed.text)
+    if (target === 0) return hunk
+    // the hunk's own context already shows the opening line
+    const before = hunk.lines.slice(0, hunk.lines.indexOf(changed))
+    if (before.some((l) => opens(l.text, target))) return hunk
+    for (let n = first.newLine - 1; n > Math.max(floor, first.newLine - 1 - max); n--) {
+      const text = lines[n - 1]
+      if (text === undefined || !opens(text, target)) continue
+      const extra = lines.slice(n - 1, first.newLine - 1).map((text, i): Line => ({ kind: "=", newLine: n + i, text }))
+      return { header: hunk.header, lines: [...extra, ...hunk.lines] }
+    }
+    return hunk
+  })
+  return { ...file, hunks }
+}
+
 /** the file as the model sees it: every reviewable line carries its new-file line number */
 export const render = (file: FileDiff): string => {
   const out = [`### ${file.path} (${file.status})`]
   for (const hunk of file.hunks) {
-    out.push(hunk.header)
-    for (const line of hunk.lines) out.push(`${line.newLine === undefined ? "     " : String(line.newLine).padStart(5)} ${line.kind} ${line.text}`)
+    // the surrounding code a hunk was extended by comes before its header, as it does in the file
+    const own = hunk.lines.findIndex((l) => l.kind !== "=")
+    for (const [i, line] of hunk.lines.entries()) {
+      if (i === own) out.push(hunk.header)
+      out.push(`${line.newLine === undefined ? "     " : String(line.newLine).padStart(5)} ${line.kind} ${line.text}`)
+    }
+    if (own === -1) out.push(hunk.header)
   }
   return out.join("\n")
 }
 
-/** lines github accepts review comments on (RIGHT side): added and context lines */
+/** lines github accepts review comments on (RIGHT side): added and context lines, not the surrounding code `extend` added */
 export const commentable = (files: ReadonlyArray<FileDiff>): Map<string, Set<number>> =>
-  new Map(files.map((f) => [f.path, new Set(f.hunks.flatMap((h) => h.lines.flatMap((l) => (l.newLine === undefined ? [] : [l.newLine]))))]))
+  new Map(files.map((f) => [f.path, new Set(f.hunks.flatMap((h) => h.lines.flatMap((l) => (l.newLine === undefined || l.kind === "=" ? [] : [l.newLine]))))]))
 
 /** keep only the sections of `diff` for files in `paths` */
 export const restrictTo = (diff: string, paths: ReadonlySet<string>): string =>

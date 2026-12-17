@@ -6,7 +6,7 @@ import { RULES_MAX } from "./domain.ts"
 const RULES = `Report only real problems a careful reviewer would block or flag: bugs, broken edge cases, security holes, data loss, race conditions, resource leaks, wrong API usage, serious performance regressions. Do not report style, naming, formatting, missing comments or docs, or speculative "consider" suggestions. When unsure, leave it out: an empty list is a good review.
 
 Rules for each finding:
-- "path" is the file path exactly as shown after "###"; "line" is a number from the left column of a line marked + or (space). Never a removed (-) line.
+- "path" is the file path exactly as shown after "###"; "line" is a number from the left column of a line marked + or (space). Never a removed (-) line, nor a = line: those are unchanged code around a hunk, shown so you know what the change sits in.
 - "title" is one short sentence. "body" explains the concrete failure: what input or state triggers it and what goes wrong. At most 4 sentences.
 - "suggestion" is the corrected full text of exactly that one line, or null when a one-line fix does not apply.
 - "confidence" is 0..1: how sure you are the problem is real.
@@ -60,7 +60,7 @@ export const reviewPrompt = (input: {
     description ? `## Description\n${description}` : "",
     input.incremental ? "Only the changes pushed since the last review are shown." : "",
     input.parts > 1 ? `This is part ${input.part} of ${input.parts} of the diff; review only what is shown.` : "",
-    "## Diff (left column: new-file line number)",
+    "## Diff (left column: new-file line number; = marks unchanged surrounding code)",
     input.files.map(render).join("\n\n"),
   ]
     .filter(Boolean)

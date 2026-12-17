@@ -24,6 +24,7 @@ import {
 import { GitHub } from "./github.ts"
 import { HEADING, Panel } from "./panel.ts"
 import { reviewPrompt, system } from "./prompt.ts"
+import { Sandbox } from "./sandbox.ts"
 import { Store } from "./store.ts"
 
 export interface Limits {
@@ -33,6 +34,8 @@ export interface Limits {
   readonly maxFileChars: number
   /** diff characters per agent call */
   readonly chunkChars: number
+  /** files per agent call */
+  readonly chunkFiles: number
   /** agent processes running at once, across all reviews */
   readonly concurrency: number
   /** reviews running or waiting at once: another is turned away, and says so */
@@ -95,6 +98,32 @@ export const anchor = (findings: ReadonlyArray<Finding>, lines: Map<string, Set<
     }
     return []
   })
+
+/**
+ * the files with each hunk reaching back to the function or block it sits in, read from the checkout
+ * (through the sandbox: the pull request is untrusted, its symlinks too). a file that can't be read
+ * is shown as the diff has it
+ */
+export const withSurroundings = (dir: string, files: ReadonlyArray<Diff.FileDiff>) =>
+  Effect.gen(function* () {
+    const sandbox = yield* Sandbox.make(dir)
+    return yield* Effect.forEach(
+      files,
+      (file) =>
+        sandbox.resolve(file.path).pipe(
+          Effect.flatMap(({ full }) =>
+            Effect.tryPromise(async () => {
+              const blob = Bun.file(full)
+              if (blob.size > Sandbox.LIMITS.maxFileBytes) throw new Error("too large")
+              return blob.text()
+            }),
+          ),
+          Effect.map((text) => Diff.extend(file, text.split("\n"))),
+          Effect.orElseSucceed(() => file),
+        ),
+      { concurrency: 8 },
+    )
+  }).pipe(Effect.orElseSucceed(() => files))
 
 /** the same problem said twice: same title near the same line, or the same kind of problem on the same line */
 const same = (a: Finding, b: Finding) =>
@@ -365,7 +394,7 @@ export const make = Effect.fn("Reviewer.make")(function* (limits: Limits, { reso
       return yield* new Skip({ reason: skipped.length > 0 ? `nothing to review: ${skippedSummary(skipped)}` : "no changes" })
     }
 
-    const chunks = Diff.chunk(selected, limits.chunkChars)
+    const chunks = Diff.chunk(selected, limits.chunkChars, limits.chunkFiles)
     yield* save(id, { files: selected.length, skippedFiles: skipped.length, chunks: chunks.length, incremental, steps: [...steps] })
     yield* reviewing
 
@@ -374,6 +403,9 @@ export const make = Effect.fn("Reviewer.make")(function* (limits: Limits, { reso
     const dir = Result.isSuccess(checkedOut) ? checkedOut.success : undefined
     // without the code the review still runs, on the diff alone, and says so
     const codeProblem = Result.isFailure(checkedOut) ? `reviewed the diff only: ${checkedOut.failure.message}` : undefined
+    // with the code, every hunk comes with the function it sits in: the model sees it without choosing to read it
+    const shown = dir === undefined ? selected : yield* timed("context", withSurroundings(dir, selected))
+    const byPath = new Map(shown.map((f) => [f.path, f]))
 
     const results = yield* Effect.forEach(
       chunks,
@@ -387,7 +419,14 @@ export const make = Effect.fn("Reviewer.make")(function* (limits: Limits, { reso
               effort: EFFORT[settings.depth],
               system: system(dir !== undefined, settings.rules),
               code: dir,
-              prompt: reviewPrompt({ title: pr.title, body: pr.body ?? "", files: chunkFiles, part: i + 1, parts: chunks.length, incremental }),
+              prompt: reviewPrompt({
+                title: pr.title,
+                body: pr.body ?? "",
+                files: chunkFiles.map((f) => byPath.get(f.path) ?? f),
+                part: i + 1,
+                parts: chunks.length,
+                incremental,
+              }),
             })
             .pipe(Semaphore.withPermit(permits)),
         ).pipe(Effect.result),
