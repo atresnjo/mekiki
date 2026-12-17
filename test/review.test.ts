@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { agentEnv, childEnv } from "../src/agent.ts"
-import { chunk, commentable, excludedBy, parseDiff, render, restrictTo, select } from "../src/diff.ts"
+import { chunk, commentable, excludedBy, extend, type FileDiff, parseDiff, render, restrictTo, select } from "../src/diff.ts"
 import { depthIn, effective, type Finding, parsePrUrl, repoIn, repoSettings, type Settings, settingsProblem } from "../src/domain.ts"
 import { system, TEAM_RULES_MAX } from "../src/prompt.ts"
 import { anchor, reviewBody, suggestionBlock, triage } from "../src/reviewer.ts"
@@ -102,6 +102,16 @@ describe("diff", () => {
     const files = parseDiff(DIFF)
     expect(chunk(files, 100_000)).toHaveLength(1)
     expect(chunk(files, 1)).toHaveLength(3)
+  })
+
+  test("caps the files in a chunk, sharing them out evenly in path order", () => {
+    const file = (path: string): FileDiff => ({ path, status: "modified", binary: false, hunks: [], additions: 1, deletions: 0 })
+    const files = ["b/2.ts", "a/1.ts", "b/1.ts", "c/1.ts", "a/2.ts", "a/3.ts", "c/2.ts", "b/3.ts", "a/4.ts"].map(file)
+    const chunks = chunk(files, 100_000, 8)
+    expect(chunks.map((c) => c.length)).toEqual([5, 4])
+    expect(chunks[0]?.map((f) => f.path)).toEqual(["a/1.ts", "a/2.ts", "a/3.ts", "a/4.ts", "b/1.ts"])
+    expect(chunk(files, 100_000)).toHaveLength(1)
+    expect(chunk([], 100_000, 8)).toEqual([])
   })
 
   test("restricts a diff to some paths", () => {
@@ -278,4 +288,87 @@ test("a repository is added as owner/repo, typed or pasted as a github link", ()
 test("the checkouts directory is absolute, so an agent started elsewhere finds the code", () => {
   expect(configFrom({}).checkouts.dir).toBe(`${process.cwd()}/.data/checkouts`)
   expect(configFrom({ MEKIKI_CHECKOUTS: "/data/checkouts" }).checkouts.dir).toBe("/data/checkouts")
+})
+
+describe("surrounding code", () => {
+  const AUTH = [
+    "// header",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "export const login = () => {",
+    "  const user = find()",
+    "  if (!user) return null",
+    "  audit(user)",
+    "  return user",
+    "}",
+  ]
+  const auth = () => parseDiff(DIFF).find((f) => f.path === "src/auth.ts") as FileDiff
+
+  test("reaches a hunk back to the line that opens its function", () => {
+    const extended = extend(auth(), AUTH)
+    const first = extended.hunks[0]?.lines[0]
+    expect(first).toEqual({ kind: "=", newLine: 9, text: "export const login = () => {" })
+    // shown before the hunk's header, as in the file, and never commented on
+    const shown = render(extended).split("\n")
+    expect(shown[1]).toBe("    9 = export const login = () => {")
+    expect(shown[2]).toStartWith("@@ -10,4 +10,5 @@")
+    expect(commentable([extended]).get("src/auth.ts")?.has(9)).toBe(false)
+  })
+
+  test("skips closing lines on the way up", () => {
+    const diff = `diff --git a/Rows.cs b/Rows.cs
+--- a/Rows.cs
++++ b/Rows.cs
+@@ -7,3 +7,3 @@ class Rows
+         var b = 2;
+-        return a;
++        return b;
+     }
+`
+    const lines = ["class Rows", "{", "    public int Get()", "    {", "        if (x) {", "        }", "        var b = 2;", "        return b;", "    }"]
+    const extended = extend(parseDiff(diff)[0] as FileDiff, lines)
+    expect(extended.hunks[0]?.lines.filter((l) => l.kind === "=").map((l) => l.newLine)).toEqual([3, 4, 5, 6])
+  })
+
+  test("leaves a hunk alone when it doesn't match the file, is at the top level or already shows its opener", () => {
+    expect(
+      extend(
+        auth(),
+        AUTH.map((l) => `${l}!`),
+      ),
+    ).toEqual(auth())
+    expect(extend(auth(), AUTH, 0)).toEqual(auth())
+    const top = parseDiff(`diff --git a/a.ts b/a.ts
+--- a/a.ts
++++ b/a.ts
+@@ -2,2 +2,2 @@
+ const a = 1
+-const b = 2
++const b = 3
+`)[0] as FileDiff
+    expect(extend(top, ["// x", "const a = 1", "const b = 3"])).toEqual(top)
+  })
+
+  test("never reaches back over the hunk before", () => {
+    const diff = `diff --git a/a.ts b/a.ts
+--- a/a.ts
++++ b/a.ts
+@@ -1,2 +1,2 @@
+-function f() {
++function g() {
+   one()
+@@ -4,2 +4,2 @@
+   three()
+-  four()
++  four(1)
+`
+    const lines = ["function g() {", "  one()", "  two()", "  three()", "  four(1)", "}"]
+    const extended = extend(parseDiff(diff)[0] as FileDiff, lines)
+    expect(extended.hunks[1]?.lines.some((l) => l.kind === "=")).toBe(false)
+  })
 })

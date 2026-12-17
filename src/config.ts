@@ -151,6 +151,8 @@ export const AppConfig = Config.all({
     maxDiffChars: Config.Int("MAX_DIFF_CHARS").pipe(Config.withDefault(400_000)),
     maxFileChars: Config.Int("MAX_FILE_CHARS").pipe(Config.withDefault(80_000)),
     chunkChars: Config.Int("CHUNK_CHARS").pipe(Config.withDefault(150_000)),
+    /** files per agent call: a call with fewer files reads more of the code around each */
+    chunkFiles: Config.Int("CHUNK_FILES").pipe(Config.withDefault(8)),
     concurrency: Config.Int("AGENT_CONCURRENCY").pipe(Config.withDefault(4)),
     /** reviews running or waiting for an agent at once: past it, a review is turned away (and says so) */
     maxQueued: Config.Int("MAX_QUEUED_REVIEWS").pipe(Config.withDefault(20)),
